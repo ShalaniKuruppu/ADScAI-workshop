@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import { useSession } from "@/lib/auth/client";
 
@@ -14,6 +14,16 @@ type MenuItem = {
 };
 
 type Cart = Record<string, number>;
+
+type PickupWindow = {
+  start: string;
+  end: string;
+  label: string;
+  capacity: number;
+  remainingCapacity: number;
+  selectable: boolean;
+  disabledReason: string | null;
+};
 
 function formatPrice(cents: number) {
   return `$${(cents / 100).toFixed(2)}`;
@@ -31,8 +41,11 @@ export function MenuClient({ items }: { items: MenuItem[] }) {
   const { data: session } = useSession();
   const [cart, setCart] = useState<Cart>({});
   const [submitting, setSubmitting] = useState(false);
+  const [loadingWindows, setLoadingWindows] = useState(false);
+  const [pickupWindows, setPickupWindows] = useState<PickupWindow[]>([]);
+  const [selectedPickupWindow, setSelectedPickupWindow] = useState<string>("");
   const [error, setError] = useState<string | null>(null);
-  const [successId, setSuccessId] = useState<string | null>(null);
+  const [success, setSuccess] = useState<{ id: string; pickupWindowLabel: string | null } | null>(null);
 
   const byCategory = useMemo(() => {
     return items.reduce<Record<string, MenuItem[]>>((acc, item) => {
@@ -46,9 +59,48 @@ export function MenuClient({ items }: { items: MenuItem[] }) {
   }, [items, cart]);
 
   const totalCount = Object.values(cart).reduce((a, b) => a + b, 0);
+  const loggedIn = !!session?.user;
+  const selectedWindow = pickupWindows.find((window) => window.start === selectedPickupWindow);
+
+  useEffect(() => {
+    if (!loggedIn) return;
+
+    let cancelled = false;
+
+    async function loadPickupWindows() {
+      setLoadingWindows(true);
+      try {
+        const res = await fetch("/api/pickup-windows", { cache: "no-store" });
+        if (!res.ok) throw new Error(`Failed (${res.status})`);
+        const windows = (await res.json()) as PickupWindow[];
+        if (cancelled) return;
+        setPickupWindows(windows);
+        setSelectedPickupWindow((current) => {
+          if (current && windows.some((window) => window.start === current && window.selectable)) {
+            return current;
+          }
+          return windows.find((window) => window.selectable)?.start ?? "";
+        });
+      } catch {
+        if (!cancelled) {
+          setPickupWindows([]);
+          setSelectedPickupWindow("");
+        }
+      } finally {
+        if (!cancelled) setLoadingWindows(false);
+      }
+    }
+
+    loadPickupWindows();
+    const interval = window.setInterval(loadPickupWindows, 60_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(interval);
+    };
+  }, [loggedIn]);
 
   function setQty(id: string, qty: number) {
-    setSuccessId(null);
+    setSuccess(null);
     setCart((prev) => {
       const next = { ...prev };
       if (qty <= 0) delete next[id];
@@ -58,6 +110,11 @@ export function MenuClient({ items }: { items: MenuItem[] }) {
   }
 
   async function placeOrder() {
+    if (!selectedWindow) {
+      setError("Choose a pickup window before placing your order.");
+      return;
+    }
+
     setSubmitting(true);
     setError(null);
     try {
@@ -69,6 +126,8 @@ export function MenuClient({ items }: { items: MenuItem[] }) {
             menuItemId,
             quantity,
           })),
+          pickupWindowStart: selectedWindow.start,
+          pickupWindowEnd: selectedWindow.end,
         }),
       });
       if (!res.ok) {
@@ -77,7 +136,7 @@ export function MenuClient({ items }: { items: MenuItem[] }) {
       }
       const order = await res.json();
       setCart({});
-      setSuccessId(order.id);
+      setSuccess({ id: order.id, pickupWindowLabel: order.pickupWindowLabel ?? selectedWindow.label });
       router.refresh();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Something went wrong");
@@ -85,8 +144,6 @@ export function MenuClient({ items }: { items: MenuItem[] }) {
       setSubmitting(false);
     }
   }
-
-  const loggedIn = !!session?.user;
 
   return (
     <section>
@@ -97,7 +154,7 @@ export function MenuClient({ items }: { items: MenuItem[] }) {
         </p>
       </div>
 
-      {successId && (
+      {success && (
         <div
           style={{
             background: "var(--success-soft)",
@@ -114,7 +171,7 @@ export function MenuClient({ items }: { items: MenuItem[] }) {
           }}
         >
           <span>
-            <strong>Order placed.</strong> We'll have it ready shortly.
+            <strong>Order placed.</strong> Pickup window: {success.pickupWindowLabel}.
           </span>
           <a href="/orders" className="btn btn-secondary" style={{ padding: "0.35rem 0.75rem", fontSize: "0.8rem" }}>
             View orders
@@ -137,6 +194,28 @@ export function MenuClient({ items }: { items: MenuItem[] }) {
           {error}
         </div>
       )}
+
+      <div className="card" style={{ padding: "1rem 1.1rem", marginBottom: "1.5rem" }}>
+        <label style={{ display: "grid", gap: "0.45rem", maxWidth: 360 }}>
+          <span style={{ fontWeight: 700 }}>Pickup window</span>
+          <select
+            className="input"
+            value={selectedPickupWindow}
+            disabled={!loggedIn || loadingWindows || pickupWindows.every((window) => !window.selectable)}
+            onChange={(event) => setSelectedPickupWindow(event.target.value)}
+          >
+            {!loggedIn && <option value="">Sign in to choose a pickup time</option>}
+            {loggedIn && loadingWindows && pickupWindows.length === 0 && <option value="">Loading times...</option>}
+            {loggedIn && !loadingWindows && pickupWindows.length === 0 && <option value="">No windows available</option>}
+            {pickupWindows.map((window) => (
+              <option key={window.start} value={window.start} disabled={!window.selectable}>
+                {window.label}
+                {!window.selectable ? ` (${window.disabledReason})` : ""}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
 
       {Object.entries(byCategory).map(([category, list]) => (
         <div key={category} style={{ marginBottom: "2.25rem" }}>
@@ -247,16 +326,18 @@ export function MenuClient({ items }: { items: MenuItem[] }) {
 
       {totalCount > 0 && (
         <div
+          className="checkout-bar"
           style={{
             position: "sticky",
             bottom: "1rem",
             background: "#0f172a",
             color: "white",
-            padding: "0.85rem 1rem 0.85rem 1.25rem",
+            padding: "0.9rem 1rem",
             borderRadius: 14,
-            display: "flex",
-            justifyContent: "space-between",
-            alignItems: "center",
+            display: "grid",
+            gridTemplateColumns: "minmax(150px, 1fr) minmax(180px, 240px) auto",
+            alignItems: "end",
+            gap: "0.85rem",
             boxShadow: "var(--shadow-lg)",
             marginTop: "1.5rem",
           }}
@@ -287,7 +368,21 @@ export function MenuClient({ items }: { items: MenuItem[] }) {
               </strong>
             </div>
           </div>
-          <button type="button" onClick={placeOrder} disabled={submitting} className="btn btn-light">
+          <div style={{ display: "grid", gap: "0.25rem", fontSize: "0.8rem", minWidth: 0 }}>
+            <span style={{ color: "rgba(255,255,255,0.72)", fontWeight: 700, textTransform: "uppercase" }}>
+              Pickup
+            </span>
+            <strong style={{ fontSize: "0.95rem", minHeight: 38, display: "flex", alignItems: "center" }}>
+              {selectedWindow?.label ?? "Choose above"}
+            </strong>
+          </div>
+          <button
+            type="button"
+            onClick={placeOrder}
+            disabled={submitting || !selectedWindow}
+            className="btn btn-light"
+            style={{ height: 38, whiteSpace: "nowrap" }}
+          >
             {submitting ? "Placing…" : "Place order →"}
           </button>
         </div>

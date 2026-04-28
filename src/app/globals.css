@@ -213,4 +213,8 @@ textarea {
   .page {
     padding: 1rem !important;
   }
+  .checkout-bar {
+    grid-template-columns: 1fr !important;
+    align-items: stretch !important;
+  }
 }

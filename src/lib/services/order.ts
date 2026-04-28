@@ -1,4 +1,5 @@
 import { prisma } from "@/lib/prisma";
+import { formatPickupWindowLabel, PickupWindowService } from "@/lib/services/pickup-windows";
 
 export class OrderService {
   static async listForUser(userId: string) {
@@ -12,37 +13,54 @@ export class OrderService {
   static async create(args: {
     userId: string;
     items: Array<{ menuItemId: string; quantity: number }>;
+    pickupWindowStart: Date;
+    pickupWindowEnd: Date;
     notes?: string;
   }) {
-    const { userId, items, notes } = args;
+    const { userId, items, pickupWindowStart, pickupWindowEnd, notes } = args;
 
-    const menuItems = await prisma.menuItem.findMany({
-      where: { id: { in: items.map((i) => i.menuItemId) }, available: true },
-    });
+    return prisma.$transaction(async (tx) => {
+      await PickupWindowService.validateOrThrow({
+        start: pickupWindowStart,
+        end: pickupWindowEnd,
+        client: tx,
+      });
 
-    const totalCents = items.reduce((sum, item) => {
-      const m = menuItems.find((mi) => mi.id === item.menuItemId);
-      if (!m) return sum;
-      return sum + m.priceCents * item.quantity;
-    }, 0);
+      const menuItems = await tx.menuItem.findMany({
+        where: { id: { in: items.map((i) => i.menuItemId) }, available: true },
+      });
 
-    return prisma.order.create({
-      data: {
-        userId,
-        notes,
-        totalCents,
-        items: {
-          create: items.map((item) => {
-            const m = menuItems.find((mi) => mi.id === item.menuItemId);
-            return {
-              menuItemId: item.menuItemId,
-              quantity: item.quantity,
-              unitPriceCents: m?.priceCents ?? 0,
-            };
-          }),
+      const availableById = new Map(menuItems.map((item) => [item.id, item]));
+      if (items.some((item) => item.quantity < 1 || !availableById.has(item.menuItemId))) {
+        throw new Error("INVALID_ORDER_ITEMS");
+      }
+
+      const totalCents = items.reduce((sum, item) => {
+        const menuItem = availableById.get(item.menuItemId);
+        return sum + (menuItem?.priceCents ?? 0) * item.quantity;
+      }, 0);
+
+      return tx.order.create({
+        data: {
+          userId,
+          notes,
+          totalCents,
+          pickupWindowStart,
+          pickupWindowEnd,
+          pickupWindowLabel: formatPickupWindowLabel(pickupWindowStart, pickupWindowEnd),
+          items: {
+            create: items.map((item) => {
+              const menuItem = availableById.get(item.menuItemId);
+              return {
+                menuItemId: item.menuItemId,
+                quantity: item.quantity,
+                unitPriceCents: menuItem?.priceCents ?? 0,
+              };
+            }),
+          },
         },
-      },
-      include: { items: { include: { menuItem: true } } },
+        include: { items: { include: { menuItem: true } } },
+      });
     });
   }
 

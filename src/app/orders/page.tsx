@@ -18,6 +18,18 @@ function formatDate(d: Date) {
   });
 }
 
+function pickupLabel(order: { pickupWindowStart: Date | null; pickupWindowEnd: Date | null; pickupWindowLabel: string | null }) {
+  if (order.pickupWindowLabel) return order.pickupWindowLabel;
+  if (!order.pickupWindowStart || !order.pickupWindowEnd) return null;
+
+  const fmt = (d: Date) =>
+    new Date(d).toLocaleTimeString(undefined, {
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  return `${fmt(order.pickupWindowStart)}-${fmt(order.pickupWindowEnd)}`;
+}
+
 function badgeClass(status: string) {
   const s = status.toLowerCase();
   if (s === "pending") return "badge badge-pending";
@@ -68,6 +80,25 @@ export default async function OrdersPage() {
       <div style={{ display: "grid", gap: "1rem" }}>
         {orders.map((order) => (
           <article key={order.id} className="card" style={{ padding: "1.1rem 1.25rem" }}>
+            {(() => {
+              const label = pickupLabel(order);
+              return label ? (
+                <div
+                  style={{
+                    display: "inline-flex",
+                    marginBottom: "0.75rem",
+                    padding: "0.25rem 0.6rem",
+                    borderRadius: 999,
+                    background: "var(--brand-soft)",
+                    color: "var(--brand)",
+                    fontSize: "0.75rem",
+                    fontWeight: 700,
+                  }}
+                >
+                  Pickup {label}
+                </div>
+              ) : null;
+            })()}
             <header
               style={{
                 display: "flex",
